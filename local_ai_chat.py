@@ -44,50 +44,93 @@ def extract_text(file_path):
 
 
 # --- 3. 核心對話處理 (Gradio 6 專屬 Dictionary 格式) ---
+# --- 3. 核心對話處理 (Gradio 6 專屬 Dictionary 格式) ---
 def bot_response(user_input, chat_history, sys_prompt, files, project_path, model, mode, temp, raw_history):
-    if not user_input and not files:
+    if not user_input and not files and not user_input.startswith("🔍"):
         return "", chat_history, "`請輸入指令或上傳檔案`", raw_history, gr.update()
 
     context = ""
     is_analysis = user_input.startswith("🔍 [系統指令: 啟動專案分析]")
 
-    # 專案分析模式：針對 T600 (4GB) 顯存進行讀取截斷
+    # 🚀 新增防呆 1：自動清除路徑頭尾的空白、引號與換行符號
+    clean_path = project_path.strip(' "\'\t\n') if project_path else ""
+
+    # --- 專案分析模式 ---
     if is_analysis:
-        context = "【系統執行：Farobot 專案深度診斷】\n"
-        if project_path and os.path.isdir(project_path):
-            for root, _, fs in os.walk(project_path):
-                if any(x in root for x in ['.git', 'node_modules', '__pycache__']): continue
-                for f in fs:
-                    if f.endswith(('.py', '.ts', '.js', '.json', '.yaml', 'Dockerfile')):
-                        text = extract_text(os.path.join(root, f))
-                        context += f"\n檔案: {f}\n內容: {text[:800]}\n"  # 限制字數防 OOM
-        user_input = "請根據上述檔案，分析專案架構並指出潛在的 Bug 或優化點。"
+        display_user_msg = f"🚀 啟動專案深度分析 ({mode})"
+
+        # 🛑 新增防呆 2：嚴格檢查路徑到底存不存在！如果不存在，直接報錯攔截！
+        if not clean_path or not os.path.isdir(clean_path):
+            error_msg = f"❌ 系統攔截：找不到資料夾路徑 `{clean_path}`！\n請檢查路徑是否拼錯，或是確認是否有雙層資料夾 (例如：`E:\\python\\python_ai_tool\\python_ai_tool`)。"
+            chat_history.append({"role": "user", "content": display_user_msg})
+            chat_history.append({"role": "assistant", "content": error_msg})
+            return "", chat_history, "路徑錯誤", raw_history, gr.update()
+
+        # 路徑正確，開始讀取專案
+        context = f"【系統執行：專案深度診斷 - 模式：{mode}】\n\n"
+        tree_str = "📂 專案目錄結構：\n"
+        file_contents = "\n📝 檔案內容擷取：\n"
+        total_chars = 0
+        char_limit = 12000  # 總字數安全上限，防 OOM
+
+        for root, dirs, fs in os.walk(clean_path):
+            # 排除不必要的環境與編譯資料夾
+            dirs[:] = [d for d in dirs if
+                       not d.startswith('.') and d not in ['node_modules', '__pycache__', 'venv', 'env']]
+
+            level = root.replace(clean_path, '').count(os.sep)
+            indent = ' ' * 4 * level
+            folder_name = os.path.basename(root) if level > 0 else os.path.basename(clean_path)
+            tree_str += f"{indent}📁 {folder_name}/\n"
+
+            sub_indent = ' ' * 4 * (level + 1)
+            for f in fs:
+                if f.endswith(('.py', '.ts', '.js', '.json', '.yaml', '.yml', 'Dockerfile', '.md', '.txt')):
+                    tree_str += f"{sub_indent}📄 {f}\n"
+
+                    # 完整分析模式才讀取內容
+                    if mode == "完整分析" and total_chars < char_limit:
+                        file_path = os.path.join(root, f)
+                        text = extract_text(file_path)
+                        snippet = text[:1000]
+                        file_contents += f"\n--- 檔案：{f} ---\n{snippet}\n"
+                        total_chars += len(snippet)
+
+        if mode == "僅目錄樹":
+            context += tree_str
+            user_input = "請根據上述的「專案目錄結構」，分析此專案的系統架構設計，並推測各資料夾與核心檔案的負責功能。"
+        else:
+            context += tree_str + file_contents
+            user_input = "請綜合上述的「目錄結構」與「檔案內容」，深入分析專案運作邏輯，並指出潛在的 Bug 或優化點。"
+
+        if len(context) > 15000:
+            context = context[:15000] + "\n\n...[因硬體記憶體限制，部分內容已截斷]...\n"
 
     if files:
         for f in files:
-            context += f"\n附件: {os.path.basename(f.name)}\n內容: {extract_text(f.name)[:1000]}\n"
+            context += f"\n附件: {os.path.basename(f.name)}\n內容: {extract_text(f.name)[:1500]}\n"
 
-    display_user_msg = "🚀 啟動專案深度分析" if is_analysis else user_input
+    # 確保顯示訊息正確
+    if not is_analysis:
+        display_user_msg = user_input
 
     try:
         # 呼叫 Ollama 推理
         response = ollama.generate(
             model=model,
-            prompt=context + user_input,
+            prompt=context + "\n\n" + user_input,
             system=sys_prompt,
             options={
                 'temperature': temp,
-                'num_ctx': 4096  # 🛡️ 關鍵救星：強制限制上下文長度為 4K tokens，保住你的 4GB 顯存！
+                'num_ctx': 4096
             }
         )
         answer = response['response']
         stats = f"⚡ 模型: {model} | ⏱️ 耗時: {response.get('total_duration', 0) / 1e9:.2f}s"
 
-        # --- 確保維持 Gradio 6 要求的字典格式 ---
         chat_history.append({"role": "user", "content": display_user_msg})
         chat_history.append({"role": "assistant", "content": answer})
 
-        # 歷史存檔邏輯
         new_entry = {
             "title": f"[{datetime.now().strftime('%H:%M')}] {display_user_msg[:12]}",
             "chat": chat_history,
@@ -102,7 +145,6 @@ def bot_response(user_input, chat_history, sys_prompt, files, project_path, mode
         chat_history.append({"role": "user", "content": display_user_msg})
         chat_history.append({"role": "assistant", "content": f"❌ 系統錯誤: {str(e)}"})
         return "", chat_history, "Error", raw_history, gr.update()
-
 
 # --- 4. UI 輔助功能 ---
 def load_record(title, history):
@@ -161,7 +203,7 @@ with gr.Blocks(title="AI 診斷工作站",theme=gr.themes.Soft(primary_hue="indi
                 analyze_btn = gr.Button("🔍 啟動專案深度分析", variant="secondary")
                 clear_chat = gr.Button("🧹 清空對話畫面", variant="secondary")
 
-            status_md = gr.Markdown("`目前狀態: 準備就緒 | GPU (T600) 加速中`")
+            status_md = gr.Markdown("`目前狀態: ")
 
     # --- 6. 事件觸發綁定 ---
     msg_input.submit(bot_response,
@@ -182,4 +224,4 @@ with gr.Blocks(title="AI 診斷工作站",theme=gr.themes.Soft(primary_hue="indi
     clear_chat.click(lambda: [], None, chatbot)
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=7860)
+    demo.launch(server_name="localhost", server_port=7860)
